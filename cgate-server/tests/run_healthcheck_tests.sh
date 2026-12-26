@@ -94,6 +94,9 @@ probe 10900
 probe 10930
 [[ $rc == 1 && "$out" != *"restart skipped"* ]] && ok "restart pending: still unhealthy" || bad "pending: rc=$rc $out"
 grep -qE "net (open|sync)" "$STATE.cmds" && bad "net open/sync sent for State=error" || ok "no net open/sync for State=error"
+set_state '{"nets":{"254":"State=ok InterfaceState=running","251":"State=error InterfaceState=running","252":"State=new InterfaceState=closed"}}'
+probe 10960
+[[ $rc == 1 ]] && ok "restart pending: a bad probe stays unhealthy" || bad "pending on bad probe: rc=$rc $out"
 net251 ok; probe 11000
 [[ ! -f "$HC_STATE_DIR/cgate-health.error-restart-pending" ]] && ok "ok clears the pending restart" || bad "pending file left after ok"
 net251 error; probe 11100; probe 11900
@@ -107,8 +110,18 @@ probe 14500
 [[ $rc == 1 ]] && ok "restart allowed again after an hour" || bad "after the hour: rc=$rc $out"
 probe 14600
 [[ $rc == 1 && "$out" != *"restart skipped"* ]] && ok "restart pending after the hour: still unhealthy" || bad "pending 14600: rc=$rc $out"
-out=$(HC_NOW=14610 HC_AGE_S=30 bash "$HC" 2>&1); probe 14620
+out=$(HC_NOW=14610 HC_AGE_S=30 bash "$HC" 2>&1)
+[[ ! -f "$HC_STATE_DIR/cgate-health.error-restart-pending" ]] && ok "startup window clears the pending restart" || bad "pending file left after startup"
+probe 14620
 [[ $rc == 0 && "$out" != *"restart skipped"* ]] && ok "startup window clears the error clock" || bad "after startup: rc=$rc $out"
+now=15520
+for last in bogus 9999999999; do
+    rm -f "$HC_STATE_DIR/cgate-health.error-restart-pending"
+    printf '%s' "$last" >"$HC_PERSIST_DIR/cgate-health.error-restart"
+    probe $now
+    [[ $rc == 1 && "$(cat "$HC_PERSIST_DIR/cgate-health.error-restart")" == "$now" ]] && ok "last restart '$last' doesn't suppress the restart" || bad "last=$last: rc=$rc $out"
+    now=$((now + 30))
+done
 kill $FAKE
 
 echo "failures: $fails"

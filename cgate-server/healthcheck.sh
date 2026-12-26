@@ -163,19 +163,22 @@ if [[ -n "$nets" ]]; then
     printf '%s' "$errors" >"$ERROR_FILE"
 fi
 
+stuck="$(awk -v now="$NOW" -v lim="$ERROR_LIMIT_S" \
+    'now - $2 >= lim { printf "net %s in error for %d min; ", $1, (now - $2) / 60 }' "$ERROR_FILE" 2>/dev/null)"
+# Stay unhealthy until the restart happens, bad probes included: the Supervisor may take longer
+# than one probe.
+if [[ -n "$stuck" && -f "$PENDING_FILE" ]]; then
+    report "${stuck}restart still pending (the watchdog restarts the add-on)"
+    exit 1
+fi
+[[ -n "$stuck" ]] || rm -f "$PENDING_FILE"
+
 if [[ -z "$bad" ]]; then
     if [[ -f "$BAD_FILE" ]]; then
         log "recovered after $(cat "$BAD_FILE" 2>/dev/null || echo '?') bad probe(s)"
         rm -f "$BAD_FILE"
     fi
-    stuck="$(awk -v now="$NOW" -v lim="$ERROR_LIMIT_S" \
-        'now - $2 >= lim { printf "net %s in error for %d min; ", $1, (now - $2) / 60 }' "$ERROR_FILE" 2>/dev/null)"
     if [[ -n "$stuck" ]]; then
-        # Stay unhealthy until the restart happens: the Supervisor may take longer than one probe.
-        if [[ -f "$PENDING_FILE" ]]; then
-            report "${stuck}restart still pending (the watchdog restarts the add-on)"
-            exit 1
-        fi
         last="$(cat "$RESTART_FILE" 2>/dev/null)"
         if [[ "$last" =~ ^[0-9]+$ ]] && ((NOW >= last && NOW - last < ERROR_RESTART_EVERY_S)); then
             report "${stuck}restart skipped (last at $(date -d "@${last}" '+%F %T' 2>/dev/null || echo "$last"))"
@@ -186,7 +189,6 @@ if [[ -z "$bad" ]]; then
         log "FAIL: ${stuck}going unhealthy (the watchdog restarts the add-on)"
         exit 1
     fi
-    rm -f "$PENDING_FILE"
     report "ok: $(tr '\n' ';' <<<"$nets")"
     exit 0
 fi
