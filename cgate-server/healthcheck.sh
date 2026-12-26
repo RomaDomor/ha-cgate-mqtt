@@ -37,6 +37,7 @@ OPEN_TIMEOUT_S="${HC_OPEN_TIMEOUT_S:-60}"    # silence allowed while a `net open
 CNI_NET="${HC_CNI_NET:-254}"
 ERROR_FILE="${STATE_DIR}/cgate-health.error-since"                          # "<net> <epoch>" lines
 RESTART_FILE="${HC_PERSIST_DIR:-/data}/cgate-health.error-restart"          # epoch of the last one
+PENDING_FILE="${STATE_DIR}/cgate-health.error-restart-pending"              # asked, not restarted yet
 ERROR_LIMIT_S="${HC_ERROR_LIMIT_S:-900}"                    # normal errors clear within ~5 min
 ERROR_RESTART_EVERY_S="${HC_ERROR_RESTART_EVERY_S:-3600}"   # a bus fault must not loop restarts
 NOW="${HC_NOW:-$(date +%s)}"
@@ -120,7 +121,7 @@ report() {
 
 age="$(cgate_age_s)"
 if [[ -n "$age" ]] && ((age < STARTUP_GRACE_S)); then
-    rm -f "$BAD_FILE" "$ERROR_FILE"
+    rm -f "$BAD_FILE" "$ERROR_FILE" "$PENDING_FILE"
     report "startup: C-Gate up for less than ${STARTUP_GRACE_S}s, not checked yet"
     exit 0
 fi
@@ -163,22 +164,29 @@ if [[ -n "$nets" ]]; then
 fi
 
 if [[ -z "$bad" ]]; then
-    stuck="$(awk -v now="$NOW" -v lim="$ERROR_LIMIT_S" \
-        'now - $2 >= lim { printf "net %s in error for %d min; ", $1, (now - $2) / 60 }' "$ERROR_FILE" 2>/dev/null)"
-    if [[ -n "$stuck" ]]; then
-        last="$(cat "$RESTART_FILE" 2>/dev/null)"
-        if [[ -n "$last" ]] && ((NOW - last < ERROR_RESTART_EVERY_S)); then
-            report "${stuck}restart skipped (last at $(date -d "@${last}" '+%F %T' 2>/dev/null || echo "$last"))"
-            exit 0
-        fi
-        echo "$NOW" >"$RESTART_FILE"
-        log "FAIL: ${stuck}going unhealthy (the watchdog restarts the add-on)"
-        exit 1
-    fi
     if [[ -f "$BAD_FILE" ]]; then
         log "recovered after $(cat "$BAD_FILE" 2>/dev/null || echo '?') bad probe(s)"
         rm -f "$BAD_FILE"
     fi
+    stuck="$(awk -v now="$NOW" -v lim="$ERROR_LIMIT_S" \
+        'now - $2 >= lim { printf "net %s in error for %d min; ", $1, (now - $2) / 60 }' "$ERROR_FILE" 2>/dev/null)"
+    if [[ -n "$stuck" ]]; then
+        # Stay unhealthy until the restart happens: the Supervisor may take longer than one probe.
+        if [[ -f "$PENDING_FILE" ]]; then
+            report "${stuck}restart still pending (the watchdog restarts the add-on)"
+            exit 1
+        fi
+        last="$(cat "$RESTART_FILE" 2>/dev/null)"
+        if [[ "$last" =~ ^[0-9]+$ ]] && ((NOW >= last && NOW - last < ERROR_RESTART_EVERY_S)); then
+            report "${stuck}restart skipped (last at $(date -d "@${last}" '+%F %T' 2>/dev/null || echo "$last"))"
+            exit 0
+        fi
+        echo "$NOW" >"$RESTART_FILE"
+        : >"$PENDING_FILE"
+        log "FAIL: ${stuck}going unhealthy (the watchdog restarts the add-on)"
+        exit 1
+    fi
+    rm -f "$PENDING_FILE"
     report "ok: $(tr '\n' ';' <<<"$nets")"
     exit 0
 fi
