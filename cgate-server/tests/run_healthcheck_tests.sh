@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")/.."
 HC="$PWD/healthcheck.sh"
 T="$(mktemp -d)"
-export HC_STATE_DIR="$T/hc" HC_NO_PID1_LOG=1 HC_AGE_S=1000 HC_GRACE=3 CGATE_PORT=20023
+export HC_STATE_DIR="$T/hc" HC_PERSIST_DIR="$T/data" HC_NO_PID1_LOG=1 HC_AGE_S=1000 HC_GRACE=3 CGATE_PORT=20023
 mkdir -p "$HC_STATE_DIR"
 STATE="$T/state.json"
 fails=0
@@ -80,6 +80,48 @@ python3 tests/fake_cgate.py "$STATE" & FAKE=$!; sleep 1
 start=$(date +%s); out=$(bash "$HC" 2>&1); rc=$?; dur=$(( $(date +%s) - start ))
 [[ $rc == 0 && "$out" == *"no C-Gate banner"* ]] && ok "silent C-Gate counted bad" || bad "silent: rc=$rc $out"
 (( dur <= 8 )) && ok "silent probe ${dur}s (< 10 s Docker timeout)" || bad "silent probe ${dur}s"
+kill $FAKE
+
+# 9-11. a network stuck in State=error (2026-12-25: 251 for 26 h, cycling error -> sync)
+reset_hc; rm -rf "$HC_PERSIST_DIR"; mkdir -p "$HC_PERSIST_DIR"
+python3 tests/fake_cgate.py "$STATE" & FAKE=$!; sleep 1
+net251() { set_state "{\"nets\":{\"254\":\"State=ok InterfaceState=running\",\"251\":\"State=$1 InterfaceState=running\",\"252\":\"State=ok InterfaceState=running\"}}"; }
+probe() { out=$(HC_NOW=$1 bash "$HC" 2>&1); rc=$?; }
+net251 error; probe 10000; net251 sync; probe 10300; net251 new; probe 10600; net251 error; probe 10899
+[[ $rc == 0 ]] && ok "error under 15 min (retry syncs between): healthy" || bad "early: rc=$rc $out"
+probe 10900
+[[ $rc == 1 && "$out" == *"net 251 in error for 15 min"* && "$(cat "$HC_PERSIST_DIR/cgate-health.error-restart")" == 10900 ]] && ok "15 min in error: unhealthy, restart recorded" || bad "stuck: rc=$rc $out"
+probe 10930
+[[ $rc == 1 && "$out" != *"restart skipped"* ]] && ok "restart pending: still unhealthy" || bad "pending: rc=$rc $out"
+grep -qE "net (open|sync)" "$STATE.cmds" && bad "net open/sync sent for State=error" || ok "no net open/sync for State=error"
+set_state '{"nets":{"254":"State=ok InterfaceState=running","251":"State=error InterfaceState=running","252":"State=new InterfaceState=closed"}}'
+probe 10960
+[[ $rc == 1 ]] && ok "restart pending: a bad probe stays unhealthy" || bad "pending on bad probe: rc=$rc $out"
+net251 ok; probe 11000
+[[ ! -f "$HC_STATE_DIR/cgate-health.error-restart-pending" ]] && ok "ok clears the pending restart" || bad "pending file left after ok"
+net251 error; probe 11100; probe 11900
+[[ $rc == 0 ]] && ok "ok resets the error clock" || bad "ok reset: rc=$rc $out"
+probe 12000
+[[ $rc == 0 && "$out" == *"restart skipped"* ]] && ok "second restart within the hour skipped" || bad "rate limit: rc=$rc $out"
+set_state '{"nets":{"254":"State=ok InterfaceState=running","251":"State=error InterfaceState=running","252":"State=new InterfaceState=closed"}}'
+probe 12030; sleep 2; net251 error; probe 12060
+[[ $rc == 0 && "$out" == *"restart skipped"* && ! -f "$HC_STATE_DIR/cgate-health.bad-count" ]] && ok "bad probe in the skip hour cleared" || bad "bad count in skip hour: rc=$rc $out"
+probe 14500
+[[ $rc == 1 ]] && ok "restart allowed again after an hour" || bad "after the hour: rc=$rc $out"
+probe 14600
+[[ $rc == 1 && "$out" != *"restart skipped"* ]] && ok "restart pending after the hour: still unhealthy" || bad "pending 14600: rc=$rc $out"
+out=$(HC_NOW=14610 HC_AGE_S=30 bash "$HC" 2>&1)
+[[ ! -f "$HC_STATE_DIR/cgate-health.error-restart-pending" ]] && ok "startup window clears the pending restart" || bad "pending file left after startup"
+probe 14620
+[[ $rc == 0 && "$out" != *"restart skipped"* ]] && ok "startup window clears the error clock" || bad "after startup: rc=$rc $out"
+now=15520
+for last in bogus 9999999999; do
+    rm -f "$HC_STATE_DIR/cgate-health.error-restart-pending"
+    printf '%s' "$last" >"$HC_PERSIST_DIR/cgate-health.error-restart"
+    probe $now
+    [[ $rc == 1 && "$(cat "$HC_PERSIST_DIR/cgate-health.error-restart")" == "$now" ]] && ok "last restart '$last' doesn't suppress the restart" || bad "last=$last: rc=$rc $out"
+    now=$((now + 30))
+done
 kill $FAKE
 
 echo "failures: $fails"
