@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# C-Gate healthcheck (1.0.9).
+# C-Gate healthcheck (1.0.10).
 #
 # Docker runs this every 30 s with --timeout=10s --retries=1, so THIS script decides when the
 # add-on is unhealthy (and the Supervisor watchdog restarts it): only after GRACE consecutive bad
@@ -9,7 +9,11 @@
 #
 # One probe = one short session: `net list` + `quit` (C-Gate then closes the socket), ~1 s.
 #  - healthy: every network's interface is running, whatever its State (new/sync/ok/error: a
-#    State=error with a running interface clears on C-Gate's next good command).
+#    State=error with a running interface usually clears on C-Gate's next good command).
+#  - stuck: a network in State=error for ERROR_LIMIT_S that hasn't been ok since (C-Gate's retry
+#    syncs and reopens in between don't count) goes unhealthy at once, so the watchdog restarts
+#    C-Gate, at most once per ERROR_RESTART_EVERY_S (kept in /data). 2026-12-25 251 stayed in
+#    error for 26 h, every write answered 408, and only a restart cleared it.
 #  - bad: an interface closed/closing/streamsclosed (a closed net doesn't auto-reopen after a
 #    clean close; 2026-09-13 the 1st floor stayed dead), no `net list` reply, or no banner.
 #  - recovery: for closed interfaces, `net open <n>` in ONE detached background job, 254 (the CNI)
@@ -31,6 +35,11 @@ BANNER_TIMEOUT_S="${HC_BANNER_TIMEOUT_S:-6}" # first line (a C-Gate without DNS 
 READ_TIMEOUT_S="${HC_READ_TIMEOUT_S:-2}"     # silence per later line; worst case 8 s < 10 s
 OPEN_TIMEOUT_S="${HC_OPEN_TIMEOUT_S:-60}"    # silence allowed while a `net open` runs
 CNI_NET="${HC_CNI_NET:-254}"
+ERROR_FILE="${STATE_DIR}/cgate-health.error-since"                          # "<net> <epoch>" lines
+RESTART_FILE="${HC_PERSIST_DIR:-/data}/cgate-health.error-restart"          # epoch of the last one
+ERROR_LIMIT_S="${HC_ERROR_LIMIT_S:-900}"                    # normal errors clear within ~5 min
+ERROR_RESTART_EVERY_S="${HC_ERROR_RESTART_EVERY_S:-3600}"   # a bus fault must not loop restarts
+NOW="${HC_NOW:-$(date +%s)}"
 
 # Docker shows healthcheck output only in `docker inspect`; mirror it to PID 1's stdout so it
 # lands in the add-on log.
@@ -111,7 +120,7 @@ report() {
 
 age="$(cgate_age_s)"
 if [[ -n "$age" ]] && ((age < STARTUP_GRACE_S)); then
-    rm -f "$BAD_FILE"
+    rm -f "$BAD_FILE" "$ERROR_FILE"
     report "startup: C-Gate up for less than ${STARTUP_GRACE_S}s, not checked yet"
     exit 0
 fi
@@ -136,7 +145,36 @@ else
     fi
 fi
 
+# Since when each network has been in error without an `ok` in between.
+if [[ -n "$nets" ]]; then
+    errors=""
+    while IFS= read -r line; do
+        n="$(grep -Eo 'network=[0-9]+' <<<"$line" | cut -d= -f2)"
+        [[ -n "$n" ]] || continue
+        since="$(awk -v n="$n" '$1 == n { print $2 }' "$ERROR_FILE" 2>/dev/null)"
+        if [[ "$line" == *"State=ok "* ]]; then
+            since=""
+        elif [[ "$line" == *"State=error "* && -z "$since" ]]; then
+            since="$NOW"
+        fi
+        [[ -n "$since" ]] && errors+="${n} ${since}"$'\n'
+    done <<<"$nets"
+    printf '%s' "$errors" >"$ERROR_FILE"
+fi
+
 if [[ -z "$bad" ]]; then
+    stuck="$(awk -v now="$NOW" -v lim="$ERROR_LIMIT_S" \
+        'now - $2 >= lim { printf "net %s in error for %d min; ", $1, (now - $2) / 60 }' "$ERROR_FILE" 2>/dev/null)"
+    if [[ -n "$stuck" ]]; then
+        last="$(cat "$RESTART_FILE" 2>/dev/null)"
+        if [[ -n "$last" ]] && ((NOW - last < ERROR_RESTART_EVERY_S)); then
+            report "${stuck}restart skipped (last at $(date -d "@${last}" '+%F %T' 2>/dev/null || echo "$last"))"
+            exit 0
+        fi
+        echo "$NOW" >"$RESTART_FILE"
+        log "FAIL: ${stuck}going unhealthy (the watchdog restarts the add-on)"
+        exit 1
+    fi
     if [[ -f "$BAD_FILE" ]]; then
         log "recovered after $(cat "$BAD_FILE" 2>/dev/null || echo '?') bad probe(s)"
         rm -f "$BAD_FILE"
